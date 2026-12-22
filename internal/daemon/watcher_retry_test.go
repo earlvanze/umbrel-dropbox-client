@@ -37,7 +37,10 @@ func TestEnsureWatcherRetriesAfterFailedStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	select {
-	case <-events:
+	case ev, ok := <-events:
+		if !ok || filepath.Base(ev.Path) != "new.txt" {
+			t.Fatalf("unexpected event %#v ok=%v", ev, ok)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("recovered watcher delivered no events")
 	}

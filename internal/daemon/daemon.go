@@ -1035,7 +1035,10 @@ func (d *Daemon) startWatcher(ctx context.Context) (<-chan watch.Event, func()) 
 	}
 	d.watching.Store(true)
 	d.log.Info("filesystem watcher started", "root", d.cfg.Root)
-	return w.Events(ctx), func() { _ = w.Close() }
+	return w.Events(ctx), func() {
+		d.watching.Store(false)
+		_ = w.Close()
+	}
 }
 
 func (d *Daemon) watchDebounce() time.Duration {
