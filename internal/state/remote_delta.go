@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/earlvanze/umbrel-dropbox-client/internal/dropbox"
 )
@@ -60,6 +61,10 @@ func (s *Store) IngestRemoteDeltaFilter(ctx context.Context, client RemoteDeltaC
 			accepted = append(accepted, entry)
 		}
 	}
+	accepted, err = s.dropKnownRevisions(accepted, remotePath)
+	if err != nil {
+		return RemoteDeltaStats{}, err
+	}
 	applied, deleted, err := s.applyRemoteDeltaMetadata(accepted, remotePath, nil)
 	if err != nil {
 		return RemoteDeltaStats{}, err
@@ -107,4 +112,59 @@ func (s *Store) applyRemoteDeltaMetadata(entries []dropbox.Metadata, remoteBase 
 		applied += count
 	}
 	return applied, deleted, nil
+}
+
+// dropKnownRevisions removes files whose exact revision a local transfer already
+// recorded, which is how Dropbox reports our own uploads back to us. Treating
+// that echo as a remote change marked the entry remote_scanned, so the next local
+// edit was silently skipped, or held as a conflict if it raced the echo.
+func (s *Store) dropKnownRevisions(entries []dropbox.Metadata, remotePath string) ([]dropbox.Metadata, error) {
+	entryPath := func(meta dropbox.Metadata) string {
+		path := meta.PathLower
+		if path == "" {
+			path = meta.PathDisplay
+		}
+		return stripRemoteBase(path, remotePath)
+	}
+	deleted := make(map[string]bool)
+	// A batch can list several revisions of one file, oldest first. Only the
+	// last one says whether the recorded revision is current.
+	latestRev := make(map[string]string)
+	for _, meta := range entries {
+		switch meta.Tag {
+		case "deleted":
+			deleted[entryPath(meta)] = true
+		case "file":
+			latestRev[entryPath(meta)] = meta.Rev
+		}
+	}
+	// A file reported together with its own or a parent's deletion must be
+	// re-applied: the deletion prunes the row this check relies on.
+	pruned := func(path string) bool {
+		for len(deleted) > 0 && path != "" {
+			if deleted[path] {
+				return true
+			}
+			cut := strings.LastIndex(path, "/")
+			if cut <= 0 {
+				return false
+			}
+			path = path[:cut]
+		}
+		return false
+	}
+	kept := make([]dropbox.Metadata, 0, len(entries))
+	for _, meta := range entries {
+		if path := entryPath(meta); meta.Tag == "file" && latestRev[path] != "" && !pruned(path) {
+			known, err := s.EntryByPath(path)
+			if err != nil {
+				return nil, err
+			}
+			if known != nil && known.Rev == latestRev[path] && known.State != "remote_scanned" {
+				continue
+			}
+		}
+		kept = append(kept, meta)
+	}
+	return kept, nil
 }
