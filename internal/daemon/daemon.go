@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/earlvanze/umbrel-dropbox-client/internal/auth"
@@ -39,6 +40,7 @@ type Daemon struct {
 	lastFullScan time.Time
 	scanTrigger  chan struct{}
 	restartReq   chan restartRequest
+	watching     atomic.Bool
 }
 
 type restartRequest struct {
@@ -87,8 +89,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 	defer shutdownHealth()
 	watchEvents, stopWatch := d.startWatcher(ctx)
 	restartWatch := func() (<-chan watch.Event, func()) { return watchEvents, stopWatch }
-	defer stopWatch() // no-op after the first stopWatch runs; we replace below
-	_ = restartWatch  // appease linters; restart re-assigns watchEvents via stopWatch + startWatcher
+	defer func() { stopWatch() }() // stop whichever watcher is current at exit
+	_ = restartWatch               // appease linters; restart re-assigns watchEvents via stopWatch + startWatcher
 	// Watch events are collected into dirty set in the main select loop
 	// Initial full scan
 	if _, err := d.RunCycle(ctx); err != nil {
@@ -129,6 +131,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 				d.log.Error("manual scan failed", "error", err)
 			}
 		case <-ticker.C:
+			watchEvents, stopWatch = d.ensureWatcher(ctx, watchEvents, stopWatch)
 			// Periodic scan: full if interval elapsed, otherwise incremental
 			incremental := false
 			if d.dirty != nil && d.dirty.Len() == 0 && time.Since(d.lastFullScan) < fullScanInterval {
@@ -148,6 +151,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		case ev, ok := <-watchEvents:
 			if !ok {
 				watchEvents = nil
+				d.watching.Store(false)
 				continue
 			}
 			_ = d.store.Event("daemon.watch", ev.Path)
@@ -775,6 +779,7 @@ func (d *Daemon) serveStatusJSON(w http.ResponseWriter, _ *http.Request) {
 		"last_event":  st.LastEvent,
 		"has_token":   tokStatus.Present,
 		"has_root":    st.Root != "",
+		"watching":    d.watching.Load(),
 	})
 }
 
@@ -1006,7 +1011,19 @@ func (d *Daemon) loadDropboxAccessToken(ctx context.Context) (string, error) {
 	return next.AccessToken, nil
 }
 
+// ensureWatcher retries a watcher that failed to start or stopped. Only watch
+// events nominate uploads, so without a retry a temporary inotify shortage at
+// startup would silently stop all uploads until the next restart.
+func (d *Daemon) ensureWatcher(ctx context.Context, events <-chan watch.Event, stop func()) (<-chan watch.Event, func()) {
+	if events != nil || !d.cfg.Watch {
+		return events, stop
+	}
+	stop()
+	return d.startWatcher(ctx)
+}
+
 func (d *Daemon) startWatcher(ctx context.Context) (<-chan watch.Event, func()) {
+	d.watching.Store(false)
 	if !d.cfg.Watch {
 		return nil, func() {}
 	}
@@ -1016,6 +1033,7 @@ func (d *Daemon) startWatcher(ctx context.Context) (<-chan watch.Event, func()) 
 		d.log.Error("filesystem watcher disabled", "error", err)
 		return nil, func() {}
 	}
+	d.watching.Store(true)
 	d.log.Info("filesystem watcher started", "root", d.cfg.Root)
 	return w.Events(ctx), func() { _ = w.Close() }
 }
