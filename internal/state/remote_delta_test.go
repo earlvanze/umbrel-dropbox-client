@@ -263,3 +263,47 @@ func TestIngestRemoteDeltaScopesCursorByRemotePath(t *testing.T) {
 		t.Fatalf("other cursor=%q", other)
 	}
 }
+
+func TestIngestRemoteDeltaIgnoresOwnUploadEcho(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Init(); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []Entry{
+		{Path: "/own.txt", Rev: "r1", ContentHash: "h", State: "clean"},
+		{Path: "/edited.txt", Rev: "r1", ContentHash: "local edit", State: "local_scanned"},
+		{Path: "/newer.txt", Rev: "r1", ContentHash: "h", State: "clean"},
+		{Path: "/pending.txt", Rev: "r1", ContentHash: "h", State: "remote_scanned"},
+		{Path: "/dir/moved.txt", Rev: "r1", ContentHash: "h", State: "clean"},
+	} {
+		if err := s.UpsertEntry(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file := func(path, rev string) dropbox.Metadata {
+		return dropbox.Metadata{Tag: "file", PathLower: path, Rev: rev, ContentHash: "h"}
+	}
+	client := &fakeRemoteDeltaClient{pages: map[string]*dropbox.ListFolderResult{"": {Cursor: "c1", Entries: []dropbox.Metadata{
+		file("/own.txt", "r1"), file("/edited.txt", "r1"), file("/newer.txt", "r2"), file("/pending.txt", "r1"),
+		{Tag: "deleted", PathLower: "/dir"}, file("/dir/moved.txt", "r1"),
+	}}}}
+	stats, err := s.IngestRemoteDelta(context.Background(), client, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.AppliedFiles != 3 || len(stats.Metadata) != 4 {
+		t.Fatalf("stats=%#v", stats)
+	}
+	for path, want := range map[string]string{
+		"/own.txt": "clean", "/edited.txt": "local_scanned", "/newer.txt": "remote_scanned", "/pending.txt": "remote_scanned", "/dir/moved.txt": "remote_scanned",
+	} {
+		got, err := s.EntryByPath(path)
+		if err != nil || got == nil || got.State != want {
+			t.Fatalf("%s: got %#v want state %s err=%v", path, got, want, err)
+		}
+	}
+}
