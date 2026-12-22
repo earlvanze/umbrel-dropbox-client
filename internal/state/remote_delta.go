@@ -127,9 +127,15 @@ func (s *Store) dropKnownRevisions(entries []dropbox.Metadata, remotePath string
 		return stripRemoteBase(path, remotePath)
 	}
 	deleted := make(map[string]bool)
+	// A batch can list several revisions of one file, oldest first. Only the
+	// last one says whether the recorded revision is current.
+	latestRev := make(map[string]string)
 	for _, meta := range entries {
-		if meta.Tag == "deleted" {
+		switch meta.Tag {
+		case "deleted":
 			deleted[entryPath(meta)] = true
+		case "file":
+			latestRev[entryPath(meta)] = meta.Rev
 		}
 	}
 	// A file reported together with its own or a parent's deletion must be
@@ -149,12 +155,12 @@ func (s *Store) dropKnownRevisions(entries []dropbox.Metadata, remotePath string
 	}
 	kept := make([]dropbox.Metadata, 0, len(entries))
 	for _, meta := range entries {
-		if path := entryPath(meta); meta.Tag == "file" && meta.Rev != "" && !pruned(path) {
+		if path := entryPath(meta); meta.Tag == "file" && latestRev[path] != "" && !pruned(path) {
 			known, err := s.EntryByPath(path)
 			if err != nil {
 				return nil, err
 			}
-			if known != nil && known.Rev == meta.Rev && known.State != "remote_scanned" {
+			if known != nil && known.Rev == latestRev[path] && known.State != "remote_scanned" {
 				continue
 			}
 		}
